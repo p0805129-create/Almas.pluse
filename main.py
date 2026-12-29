@@ -1,6 +1,6 @@
 import os
 import sqlite3
-import asyncio
+import logging
 
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -16,32 +16,44 @@ from telegram.ext import (
     Application,
     CommandHandler,
     CallbackQueryHandler,
-    ContextTypes,
-    MessageHandler,
-    filters
+    ContextTypes
 )
 
 load_dotenv()
+
+# ---------------- CONFIG ----------------
 
 TOKEN = os.getenv("BOT_TOKEN")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
 TIMEZONE = os.getenv("TIMEZONE", "Asia/Tehran")
 
-DB = "almas.db"
+DB_DIR = "/tmp/almas_plus"
+os.makedirs(DB_DIR, exist_ok=True)
+
+DB = os.path.join(DB_DIR, "almas.db")
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s - %(levelname)s - %(message)s"
+)
+
+logger = logging.getLogger(__name__)
+
 
 # ---------------- DATABASE ----------------
 
 def connect():
-    return sqlite3.connect(DB)
+    return sqlite3.connect(DB, timeout=30)
 
 
 def setup():
+
     with connect() as db:
 
         db.execute("""
         CREATE TABLE IF NOT EXISTS accounts (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT,
+            name TEXT NOT NULL,
             diamonds INTEGER DEFAULT 0
         )
         """)
@@ -49,7 +61,7 @@ def setup():
         db.execute("""
         CREATE TABLE IF NOT EXISTS farmers (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT
+            name TEXT NOT NULL
         )
         """)
 
@@ -89,11 +101,14 @@ def set_setting(key, value):
         """, (key, value))
 
 
-def log(text):
+def log_event(description):
     with connect() as db:
         db.execute(
             "INSERT INTO history(description,created_at) VALUES(?,?)",
-            (text, datetime.now().isoformat())
+            (
+                description,
+                datetime.now(ZoneInfo(TIMEZONE)).isoformat()
+            )
         )
 
 
@@ -101,16 +116,17 @@ def log(text):
 
 def is_admin(update):
     return (
-        update.effective_user
+        update.effective_user is not None
         and update.effective_user.id == ADMIN_ID
+        and ADMIN_ID != 0
     )
 
 
-# ---------------- MAIN MENU ----------------
+# ---------------- MENU ----------------
 
 def main_keyboard():
 
-    return InlineKeyboardMarkup([
+    keyboard = [
 
         [
             InlineKeyboardButton(
@@ -135,7 +151,7 @@ def main_keyboard():
 
         [
             InlineKeyboardButton(
-                "📊 آمار و گزارش",
+                "📊 آمار کلی",
                 callback_data="stats"
             )
         ],
@@ -166,7 +182,9 @@ def main_keyboard():
             )
         ]
 
-    ])
+    ]
+
+    return InlineKeyboardMarkup(keyboard)
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -176,7 +194,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await update.message.reply_text(
         "💎 به پنل مدیریت Almas_Plus خوش آمدید!\n\n"
-        "یکی از گزینه‌های زیر را انتخاب کنید:",
+        "یکی از گزینه‌ها را انتخاب کنید:",
         reply_markup=main_keyboard()
     )
 
@@ -197,12 +215,15 @@ async def show_accounts(query):
 
     for row in rows:
         text += (
-            f"🆔 {row[0]}\n"
-            f"👤 {row[1]}\n"
-            f"💎 {row[2]}\n\n"
+            f"🆔 شناسه: {row[0]}\n"
+            f"👤 نام: {row[1]}\n"
+            f"💎 الماس: {row[2]}\n\n"
         )
 
-    text += "\nبرای افزودن حساب:\n/addaccount نام"
+    text += (
+        "\nافزودن حساب:\n"
+        "/addaccount نام"
+    )
 
     await query.edit_message_text(text)
 
@@ -212,7 +233,7 @@ async def add_account(update, context):
     if not is_admin(update):
         return
 
-    name = " ".join(context.args)
+    name = " ".join(context.args).strip()
 
     if not name:
         await update.message.reply_text(
@@ -226,7 +247,7 @@ async def add_account(update, context):
             (name,)
         )
 
-    log(f"Account added: {name}")
+    log_event(f"Account added: {name}")
 
     await update.message.reply_text(
         f"✅ حساب {name} اضافه شد."
@@ -235,7 +256,7 @@ async def add_account(update, context):
 
 # ---------------- BALANCE ----------------
 
-async def balance(query):
+async def show_balance(query):
 
     with connect() as db:
         rows = db.execute(
@@ -244,12 +265,15 @@ async def balance(query):
 
     total = sum(row[1] for row in rows)
 
-    text = "💎 موجودی حساب‌ها\n\n"
+    text = "💎 موجودی الماس‌ها\n\n"
+
+    if not rows:
+        text += "هنوز حسابی وجود ندارد."
 
     for name, diamonds in rows:
         text += f"👤 {name}: {diamonds} الماس\n"
 
-    text += f"\n💎 مجموع: {total}"
+    text += f"\n💎 مجموع کل: {total}"
 
     await query.edit_message_text(text)
 
@@ -274,7 +298,7 @@ async def change_balance(update, context):
 
     except ValueError:
         await update.message.reply_text(
-            "شناسه و مقدار باید عدد معتبر باشند."
+            "❌ مقادیر باید عدد مثبت باشند."
         )
         return
 
@@ -287,19 +311,25 @@ async def change_balance(update, context):
 
         if not row:
             await update.message.reply_text(
-                "حساب پیدا نشد."
+                "❌ حساب پیدا نشد."
             )
             return
 
         db.execute(
-            "UPDATE accounts SET diamonds=diamonds+? WHERE id=?",
+            """
+            UPDATE accounts
+            SET diamonds=diamonds+?
+            WHERE id=?
+            """,
             (amount, account_id)
         )
 
-    log(f"{amount} diamonds added to {row[0]}")
+    log_event(
+        f"{amount} diamonds added to {row[0]}"
+    )
 
     await update.message.reply_text(
-        "✅ الماس ثبت شد."
+        f"✅ {amount} الماس به حساب {row[0]} اضافه شد."
     )
 
 
@@ -323,7 +353,7 @@ async def remove_balance(update, context):
 
     except ValueError:
         await update.message.reply_text(
-            "مقادیر نامعتبر هستند."
+            "❌ مقادیر نامعتبر هستند."
         )
         return
 
@@ -336,16 +366,22 @@ async def remove_balance(update, context):
 
         if not row or row[1] < amount:
             await update.message.reply_text(
-                "حساب وجود ندارد یا موجودی کافی نیست."
+                "❌ حساب وجود ندارد یا موجودی کافی نیست."
             )
             return
 
         db.execute(
-            "UPDATE accounts SET diamonds=diamonds-? WHERE id=?",
+            """
+            UPDATE accounts
+            SET diamonds=diamonds-?
+            WHERE id=?
+            """,
             (amount, account_id)
         )
 
-    log(f"{amount} diamonds removed from {row[0]}")
+    log_event(
+        f"{amount} diamonds removed from {row[0]}"
+    )
 
     await update.message.reply_text(
         "✅ موجودی اصلاح شد."
@@ -364,12 +400,12 @@ async def show_farmers(query):
     text = "🤖 ممبرگیرهای ثبت‌شده:\n\n"
 
     if not rows:
-        text += "هنوز ممبرگیری اضافه نشده است."
+        text += "هنوز ممبرگیری ثبت نشده است."
 
     for row in rows:
         text += f"🆔 {row[0]} | {row[1]}\n"
 
-    text += "\nبرای افزودن:\n/addfarmer نام"
+    text += "\nافزودن:\n/addfarmer نام"
 
     await query.edit_message_text(text)
 
@@ -379,7 +415,7 @@ async def add_farmer(update, context):
     if not is_admin(update):
         return
 
-    name = " ".join(context.args)
+    name = " ".join(context.args).strip()
 
     if not name:
         await update.message.reply_text(
@@ -393,10 +429,10 @@ async def add_farmer(update, context):
             (name,)
         )
 
-    log(f"Farmer added: {name}")
+    log_event(f"Farmer added: {name}")
 
     await update.message.reply_text(
-        f"✅ {name} اضافه شد."
+        f"✅ ممبرگیر {name} ثبت شد."
     )
 
 
@@ -414,7 +450,9 @@ async def remove_farmer(update, context):
     try:
         farmer_id = int(context.args[0])
     except ValueError:
-        await update.message.reply_text("شناسه نامعتبر است.")
+        await update.message.reply_text(
+            "شناسه نامعتبر است."
+        )
         return
 
     with connect() as db:
@@ -424,26 +462,28 @@ async def remove_farmer(update, context):
         )
 
     if cursor.rowcount:
-        log(f"Farmer removed: {farmer_id}")
+        log_event(f"Farmer removed: {farmer_id}")
         await update.message.reply_text("✅ حذف شد.")
     else:
-        await update.message.reply_text("ممبرگیر پیدا نشد.")
+        await update.message.reply_text(
+            "❌ ممبرگیر پیدا نشد."
+        )
 
 
 # ---------------- SCHEDULE ----------------
 
-async def schedule_status(query):
+async def show_schedule(query):
 
     start_time = setting("start_time", "08:00")
     end_time = setting("end_time", "23:00")
     active = setting("active", "0")
 
     await query.edit_message_text(
-        "⏰ تنظیمات زمان‌بندی\n\n"
+        "⏰ زمان‌بندی Almas_Plus\n\n"
         f"شروع: {start_time}\n"
         f"پایان: {end_time}\n"
-        f"وضعیت: {'🟢 فعال' if active == '1' else '🔴 غیرفعال'}\n\n"
-        "تنظیم ساعت:\n"
+        f"وضعیت: {'🟢 فعال' if active == '1' else '🔴 متوقف'}\n\n"
+        "برای تغییر:\n"
         "/settime 08:00 23:00"
     )
 
@@ -514,79 +554,94 @@ async def scheduled_check(context):
                 )
             )
 
-    except Exception as error:
-        print("Scheduler error:", error)
+    except Exception:
+        logger.exception("Scheduler error")
 
 
-# ---------------- CALLBACKS ----------------
+# ---------------- STATISTICS ----------------
+
+async def show_stats(query):
+
+    with connect() as db:
+
+        accounts = db.execute(
+            "SELECT COUNT(*) FROM accounts"
+        ).fetchone()[0]
+
+        farmers = db.execute(
+            "SELECT COUNT(*) FROM farmers"
+        ).fetchone()[0]
+
+        diamonds = db.execute(
+            "SELECT SUM(diamonds) FROM accounts"
+        ).fetchone()[0] or 0
+
+    await query.edit_message_text(
+        "📊 آمار کلی Almas_Plus\n\n"
+        f"👤 تعداد حساب‌ها: {accounts}\n"
+        f"🤖 تعداد ممبرگیرها: {farmers}\n"
+        f"💎 مجموع الماس: {diamonds}"
+    )
+
+
+# ---------------- HISTORY ----------------
+
+async def show_history(query):
+
+    with connect() as db:
+        rows = db.execute(
+            """
+            SELECT description,created_at
+            FROM history
+            ORDER BY id DESC
+            LIMIT 10
+            """
+        ).fetchall()
+
+    text = "📋 تاریخچه فعالیت‌ها\n\n"
+
+    if not rows:
+        text += "تاریخچه خالی است."
+
+    for description, date in rows:
+        text += f"• {description}\n{date}\n\n"
+
+    await query.edit_message_text(text)
+
+
+# ---------------- BUTTONS ----------------
 
 async def buttons(update, context):
 
     query = update.callback_query
 
     if query.from_user.id != ADMIN_ID:
-        await query.answer("دسترسی ندارید.")
+        await query.answer(
+            "دسترسی ندارید.",
+            show_alert=True
+        )
         return
 
     await query.answer()
 
     action = query.data
 
-    if action == "accounts":
-        await show_accounts(query)
+    actions = {
+        "accounts": show_accounts,
+        "balance": show_balance,
+        "farmers": show_farmers,
+        "schedule": show_schedule,
+        "stats": show_stats,
+        "history": show_history
+    }
 
-    elif action == "balance":
-        await balance(query)
-
-    elif action == "farmers":
-        await show_farmers(query)
-
-    elif action == "schedule":
-        await schedule_status(query)
-
-    elif action == "stats":
-
-        with connect() as db:
-            accounts = db.execute(
-                "SELECT COUNT(*) FROM accounts"
-            ).fetchone()[0]
-
-            farmers = db.execute(
-                "SELECT COUNT(*) FROM farmers"
-            ).fetchone()[0]
-
-            diamonds = db.execute(
-                "SELECT SUM(diamonds) FROM accounts"
-            ).fetchone()[0] or 0
-
-        await query.edit_message_text(
-            "📊 آمار Almas_Plus\n\n"
-            f"👤 حساب‌ها: {accounts}\n"
-            f"🤖 ممبرگیرها: {farmers}\n"
-            f"💎 مجموع الماس: {diamonds}"
-        )
-
-    elif action == "history":
-
-        with connect() as db:
-            rows = db.execute(
-                "SELECT description,created_at FROM history "
-                "ORDER BY id DESC LIMIT 10"
-            ).fetchall()
-
-        text = "📋 آخرین فعالیت‌ها:\n\n"
-
-        for description, date in rows:
-            text += f"• {description}\n{date}\n\n"
-
-        await query.edit_message_text(
-            text or "تاریخچه خالی است."
-        )
+    if action in actions:
+        await actions[action](query)
 
     elif action == "startfarm":
 
         set_setting("active", "1")
-        log("System started")
+        log_event("System started")
 
         await query.edit_message_text(
             "🟢 سیستم فعال شد.",
@@ -596,7 +651,7 @@ async def buttons(update, context):
     elif action == "stopfarm":
 
         set_setting("active", "0")
-        log("System stopped")
+        log_event("System stopped")
 
         await query.edit_message_text(
             "🔴 سیستم متوقف شد.",
@@ -604,7 +659,7 @@ async def buttons(update, context):
         )
 
 
-# ---------------- HELP ----------------
+# ---------------- COMMAND HELP ----------------
 
 async def help_command(update, context):
 
@@ -624,13 +679,23 @@ async def help_command(update, context):
     )
 
 
-# ---------------- MAIN ----------------
+# ---------------- ERROR HANDLER ----------------
+
+async def error_handler(update, context):
+
+    logger.exception(
+        "Telegram application error:",
+        exc_info=context.error
+    )
+
+
+# ---------------- START BOT ----------------
 
 def main():
 
     if not TOKEN or not ADMIN_ID:
         raise RuntimeError(
-            "BOT_TOKEN و ADMIN_ID باید تنظیم شوند."
+            "BOT_TOKEN و ADMIN_ID تنظیم نشده‌اند."
         )
 
     setup()
@@ -651,13 +716,15 @@ def main():
 
     app.add_handler(CallbackQueryHandler(buttons))
 
+    app.add_error_handler(error_handler)
+
     app.job_queue.run_repeating(
         scheduled_check,
         interval=1800,
         first=10
     )
 
-    print("Almas_Plus Started!")
+    logger.info("Almas_Plus started successfully.")
 
     app.run_polling()
 
